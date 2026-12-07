@@ -87,14 +87,26 @@ def validate(rows):
 
 
 def derive(row):
-    """Add the measures the fact table needs but the API does not return."""
-    derived = dict(row)
-    if row.get("temp_max") is not None and row.get("temp_min") is not None:
-        derived["temp_avg"] = _round((row["temp_max"] + row["temp_min"]) / 2)
+    """Add the measures the fact table needs, and fix the stored precision.
 
+    temp_max, temp_min and precipitation are rounded here rather than left to
+    the NUMERIC(4,1)/NUMERIC(6,1) column types: the precision the database
+    stores should be visible in the code that produces it, so a test, a log
+    line or an export sees the same value the table does.
+    """
+    derived = dict(row)
+    for field in ("temp_max", "temp_min", "precipitation"):
+        if derived.get(field) is not None:
+            derived[field] = _round(derived[field])
+
+    if derived.get("temp_max") is not None and derived.get("temp_min") is not None:
+        derived["temp_avg"] = _round((derived["temp_max"] + derived["temp_min"]) / 2)
+
+    # Uses the rounded value, so is_rainy_day always agrees with the number
+    # stored in precipitation.
     derived["is_rainy_day"] = (
-        row.get("precipitation") is not None
-        and row["precipitation"] >= config.RAINY_DAY_MM
+        derived.get("precipitation") is not None
+        and derived["precipitation"] >= config.RAINY_DAY_MM
     )
     return derived
 
@@ -127,6 +139,17 @@ def build_dim_date(start, end=None):
         "is_weekend": d.weekday() >= 5,
         "season": season_for(d.month),
     } for d in days]
+
+
+def api_row_count(payload):
+    """How many daily rows the API returned -- the extract-side row count.
+
+    pipeline.py reconciles loaded + rejected against this instead of against
+    len(records): a row that vanished before the load stage would otherwise
+    cancel itself out of the check.
+    """
+    daily = payload.get("daily") or {}
+    return len(daily.get("time") or [])
 
 
 def transform_town(city_id, town, payload):

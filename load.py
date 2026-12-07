@@ -319,7 +319,8 @@ def finish_run(
 ) -> None:
     """Close the run row: finished_at, counts, status, error text.
 
-    status is 'success' or 'failed' (the table has a CHECK constraint).
+    status is 'success', 'partial' or 'failed' (the table has a CHECK
+    constraint). 'partial' means at least one town was skipped this run.
     Truncate very long error messages so one bad run cannot bloat the table.
     """
     # Truncate defensively. An empty string is stored as NULL so queries

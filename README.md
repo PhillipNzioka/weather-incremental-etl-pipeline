@@ -30,6 +30,7 @@ weather_etl/
 ├── load.py               # psycopg2: DDL, UPSERTs, watermarks, run log, rejects
 ├── config.py             # all settings (towns, dates, thresholds, HTTP tuning)
 ├── sql/create_tables.sql # idempotent star schema + control tables
+├── sql/business_questions.sql # the three reporting queries
 ├── logs/pipeline.log     # append-only run log (created on first run)
 ├── requirements.txt
 └── .env                  # DATABASE_URL (not committed)
@@ -71,9 +72,14 @@ start = config.START_DATE     if no watermark      # first run: backfill
       = watermark + 1 day     otherwise            # later runs: only new days
 ```
 
-If `start > end`, nothing is new yet, and the pipeline skips the town without
-calling the API. The delay exists because the archive does not publish the last
-few days.
+If `start > end`, nothing is new yet, and the pipeline skips the town without calling the API. The delay exists because the archive does not publish the last few days.
+
+Geocoding, extract and transform run inside a per-town `try`/`except`. A
+network failure that outlasts the retries, an empty `daily` block, or an
+unexpected payload shape skips that town with a warning and the run carries on.
+The skipped town's watermark does not move, so the next run retries the same
+window. The load calls are deliberately outside that guard: a database error has
+aborted the transaction, so it must reach the outer handler and roll back.
 
 #### 5. Transform (`transform.py`, pure: no network, no DB)
 
@@ -82,8 +88,11 @@ few days.
   a missing required value, `temp_max < temp_min`, a temperature outside
   `TEMP_MIN_C..TEMP_MAX_C`, negative precipitation, or a duplicate
   `(city, date)` inside the batch (it rejects both copies).
-- `derive()` adds `temp_avg` (half-up rounded to `config.DECIMALS`) and
-  `is_rainy_day` (`precipitation >= config.RAINY_DAY_MM`).
+- `derive()` adds `temp_avg` and `is_rainy_day`
+  (`precipitation >= config.RAINY_DAY_MM`). It also rounds `temp_max`,
+  `temp_min` and `precipitation` to `config.DECIMALS` here, so the stored
+  precision is visible in the code instead of being left to the `NUMERIC`
+  column types.
 - `build_dim_date(start, end)` builds the calendar rows for the requested
   window, so every fact date has a `dim_date` parent (foreign key).
 - `transform_town()` runs all of the above and returns `(records, rejects)`.
@@ -92,6 +101,10 @@ few days.
 
 Bad rows never abort a run. The pipeline writes them to `rejected_records` with
 the original payload as JSONB for debugging.
+
+After loading a town, the pipeline reconciles against the number of days the
+API actually returned (`api_row_count`): `api rows = loaded + rejected`. A
+mismatch is logged as an error, so a row lost on the way in cannot hide.
 
 #### 6. Load (`load.py`)
 
@@ -117,7 +130,8 @@ bookkeeping survives that rollback.
 #### 8. Finish
 
 On success, the pipeline closes the run row with `status = 'success'` and the
-totals. On failure, it rolls back the data transaction, writes the error
+totals. If any town was skipped, the status is `'partial'` and the skipped towns
+are named in the log. On failure, it rolls back the data transaction, writes the error
 (truncated to 2000 chars) to the run row as `failed`, and exits with code `1`.
 
 ### Schema
@@ -127,7 +141,7 @@ totals. On failure, it rolls back the data transaction, writes the error
 | `dim_city` | One row per town: geocoding id, name, county, lat/lon, elevation, population, timezone |
 | `dim_date` | Calendar: year, month, month name, weekday, weekend flag, season (long rains / short rains / dry) |
 | `fact_daily_weather` | Grain: one row per city per day. `temp_max`, `temp_min`, `temp_avg`, `precipitation`, `rain`, `wind_max`, `is_rainy_day` |
-| `etl_run_log` | One row per run: status, timings, extracted/loaded/rejected, error message |
+| `etl_run_log` | One row per run: status (`running`, `success`, `partial`, `failed`), timings, extracted/loaded/rejected, error message |
 | `etl_watermark` | `last_date` loaded per city. This is what makes the run incremental |
 | `rejected_records` | Quarantined rows with reason, original payload (JSONB) and run id |
 
@@ -188,8 +202,8 @@ Windows without activating the venv:
 .venv\Scripts\python.exe pipeline.py
 ```
 
-Exit codes: `0` for success, `1` for failure (a connection error, or an
-exception during the run). Details are in `logs/pipeline.log` and
+Exit codes: `0` for success or partial, `1` for failure (a connection error, or
+an exception during the run). Details are in `logs/pipeline.log` and
 `etl_run_log.error_message`.
 
 Console and log output look like this:
@@ -251,10 +265,10 @@ Connection or SSL errors: check the host and port, and check that
 unreachable or returned nothing for every town. The pipeline records the run as
 `failed` and writes no data.
 
-A request fails after retries: the pipeline skips only that town, with a
-`fetch failed after retries` warning, and the other towns still load. The
-skipped town's watermark does not move, so the next run picks up the same
-window.
+A request fails after retries, or the API returns an empty `daily` block: the
+pipeline skips that town with a warning, the other towns still load, and the run
+is recorded as `partial`. The skipped town's watermark does not move, so the
+next run picks up the same window.
 
 Rows landed in `rejected_records`: read `reason` there. The original API row is
 in `payload`.
@@ -280,6 +294,10 @@ SELECT c.name, w.last_date
 FROM etl_watermark w JOIN dim_city c USING (city_id)
 ORDER BY c.name;
 ```
+
+`sql/business_questions.sql` holds the three reports the data exists to answer:
+the wettest town in each month, rainy days per town in the long and short
+rains, and each town's hottest and coldest day.
 
 ---
 

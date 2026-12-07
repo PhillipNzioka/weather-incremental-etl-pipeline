@@ -6,8 +6,6 @@ import logging
 import sys
 from datetime import date, timedelta
 
-import requests
-
 import config
 import extract
 import load
@@ -96,10 +94,24 @@ def main(argv: list[str] | None = None) -> int:
         load.create_tables(conn)
         run_id = load.start_run(conn)
         cities: list[dict] = []
+        # Towns this run could not load. Any entry here makes the run 'partial'
+        # instead of 'success', so a green status always means every town landed.
+        skipped: list[str] = []
         for town in config.TOWNS:
-            city = extract.get_geocode(town)
+            # One town's geocoding trouble (network, DNS, 5xx, a malformed
+            # response) must not take down the other four.
+            try:
+                city = extract.get_geocode(town)
+            except Exception as exc:
+                logger.warning(
+                    "%s: geocoding failed, skipping this town: %s: %s",
+                    town, type(exc).__name__, exc,
+                )
+                skipped.append(town)
+                continue
             if city is None:
                 logger.warning("%s: no geocoding result, skipping this town", town)
+                skipped.append(town)
                 continue
             cities.append(city)
 
@@ -123,18 +135,29 @@ def main(argv: list[str] | None = None) -> int:
             start, end = window
             logger.info("%s: fetching %s..%s", town, start, end)
 
-            # Extract. get_json has already retried; a RequestException here
-            # means every attempt failed (network, timeout, 5xx/429). That is a
-            # source problem, not a bug: skip the town, keep the run.
+            # Extract + transform, isolated per town. get_json has already
+            # retried, so anything here is a source problem, not a bug: a
+            # network failure, an empty `daily` block (ValueError from reshape)
+            # or an unexpected payload shape. Skip this town, keep the run.
+            # The load calls below stay OUTSIDE this guard on purpose: a database
+            # error has aborted the transaction, so it must reach the outer
+            # handler and roll everything back rather than be skipped.
             try:
                 payload = extract.fetch_weather(
                     city["latitude"], city["longitude"], start, end
                 )
-            except requests.RequestException as exc:
-                logger.warning("%s: fetch failed after retries, skipped: %s", town, exc)
+                records, rejects = transform.transform_town(city_id, town, payload)
+            except Exception as exc:
+                logger.warning(
+                    "%s: skipped after extract/transform error: %s: %s",
+                    town, type(exc).__name__, exc,
+                )
+                skipped.append(town)
                 continue
 
-            records, rejects = transform.transform_town(city_id, town, payload)
+            # The row count from the API response, not from transform's output:
+            # that is what the reconciliation below compares against.
+            api_rows = transform.api_row_count(payload)
 
             # The run_id travels inside each row so insert_rejected keeps its
             # simple (conn, rows) signature.
@@ -155,8 +178,10 @@ def main(argv: list[str] | None = None) -> int:
                 last_loaded = max(record["weather_date"] for record in records)
                 load.set_watermark(conn, city_id, last_loaded)
 
-            # Reconcile rows per town
-            town_extracted = len(records) + len(rejects)
+            # Reconcile against the API: every day the source returned must be
+            # stored or quarantined. Comparing len(records) here would hide a
+            # row dropped between reshape and the load.
+            town_extracted = api_rows
             if town_extracted != written + len(rejects):
                 logger.error(
                     "%s: reconciliation mismatch extracted=%d loaded=%d rejected=%d",
@@ -182,9 +207,18 @@ def main(argv: list[str] | None = None) -> int:
         #  is written and the watermarks stay where they were, so the next
         #  run re-fetches exactly the same window.
         conn.commit()
-        load.finish_run(conn, run_id, "success", extracted, loaded, rejected)
+
+        # A run that skipped a town stored real data, so 'success' would
+        # overstate it and 'failed' would understate it: record 'partial'.
+        status = "partial" if skipped else "success"
+        load.finish_run(conn, run_id, status, extracted, loaded, rejected)
+        if skipped:
+            logger.warning(
+                "run %s partial: skipped towns: %s", run_id, ", ".join(skipped)
+            )
         logger.info(
-            "pipeline finished: extracted=%d loaded=%d rejected=%d",
+            "pipeline finished: status=%s extracted=%d loaded=%d rejected=%d",
+            status,
             extracted,
             loaded,
             rejected,

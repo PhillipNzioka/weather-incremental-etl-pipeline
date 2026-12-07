@@ -60,12 +60,36 @@ CREATE TABLE IF NOT EXISTS etl_run_log (
     started_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     finished_at     TIMESTAMPTZ,
     status          TEXT NOT NULL DEFAULT 'running'
-                    CHECK (status IN ('running', 'success', 'failed')),
+                    CHECK (status IN ('running', 'success', 'partial', 'failed')),
     rows_extracted  INTEGER NOT NULL DEFAULT 0,
     rows_loaded     INTEGER NOT NULL DEFAULT 0,
     rows_rejected   INTEGER NOT NULL DEFAULT 0,
     error_message   TEXT
 );
+
+-- 'partial' was added after the first release: a run that skipped a town is
+-- neither a success nor a failure. CREATE TABLE IF NOT EXISTS does nothing to
+-- a table that already exists, so recreate the status CHECK explicitly.
+-- PostgreSQL named the original constraint itself, so drop whatever check
+-- constraints exist rather than guessing the name; both steps are idempotent.
+DO $$
+DECLARE
+    existing_constraint TEXT;
+BEGIN
+    FOR existing_constraint IN
+        SELECT conname
+          FROM pg_constraint
+         WHERE conrelid = 'etl_run_log'::regclass
+           AND contype = 'c'
+    LOOP
+        EXECUTE format('ALTER TABLE etl_run_log DROP CONSTRAINT %I',
+                       existing_constraint);
+    END LOOP;
+END
+$$;
+
+ALTER TABLE etl_run_log ADD CONSTRAINT etl_run_log_status_check
+    CHECK (status IN ('running', 'success', 'partial', 'failed'));
 
 CREATE TABLE IF NOT EXISTS etl_watermark (
     city_id     INTEGER PRIMARY KEY REFERENCES dim_city (city_id),
